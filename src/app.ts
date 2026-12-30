@@ -29,6 +29,18 @@ import type { Store } from './store.js';
 const MOBILE_REDIRECT = 'w4gznoti://auth';
 const WS_AUTH_TIMEOUT_MS = 10_000;
 const SWEEP_MS = 30_000;
+/** HEIC photos one member can have waiting. The app sends them one by one. */
+const MAX_IN_LINE = 3;
+/** How often one member can post to Discord. */
+const POSTS = { max: 5, timeWindow: '10 minutes' };
+
+/**
+ * Where a reverse proxy of ours can connect from: this machine or its private network.
+ * The visitor is the last address in X-Forwarded-For that is not one of these. What comes
+ * before it was sent by the visitor, who could name a new address each time and so never
+ * reach a rate limit.
+ */
+const OUR_PROXIES = ['loopback', 'linklocal', 'uniquelocal'];
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -43,6 +55,7 @@ export interface AppOptions {
   webUrl: string;
   /** Folder with the built Flutter web app; served when it exists. */
   webDist?: string;
+  /** Whether visitors come in through a reverse proxy, which names them in X-Forwarded-For. */
   trustProxy?: boolean;
   logger?: boolean;
   /** Also notify members about what they write themselves, to try things out alone. */
@@ -91,7 +104,7 @@ function bearer(req: FastifyRequest): string {
 export async function buildApp(opts: AppOptions) {
   const { store, gateway } = opts;
   const app = Fastify({
-    trustProxy: opts.trustProxy ?? false,
+    trustProxy: opts.trustProxy ? OUR_PROXIES : false,
     logger: opts.logger
       ? {
           serializers: {
@@ -196,7 +209,9 @@ export async function buildApp(opts: AppOptions) {
   await app.register(
     async (api) => {
       api.decorateRequest('userId', '');
-      api.addHook('onRequest', async (req, reply) => {
+      // The rate limit counts in onRequest. These checks come right after it and before the
+      // body is read, so that requests they turn away are counted too.
+      api.addHook('preParsing', async (req, reply) => {
         const userId = auth.userOf(bearer(req));
         if (!userId) return reply.code(401).send({ error: 'unauthorized' });
         req.userId = userId;
@@ -219,7 +234,7 @@ export async function buildApp(opts: AppOptions) {
 
       // Everything below is for members of the server only.
       await api.register(async (members) => {
-        members.addHook('onRequest', async (req, reply) => {
+        members.addHook('preParsing', async (req, reply) => {
           if (!(await gateway.getMember(req.userId))) {
             return reply.code(403).send({ error: 'not_member' });
           }
@@ -264,18 +279,31 @@ export async function buildApp(opts: AppOptions) {
           { parseAs: 'buffer', bodyLimit: MAX_PHOTO_BYTES },
           (_req, body, done) => done(null, body),
         );
-        const converting = { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } };
+        const conversion = { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } };
+        /** Photos in line by member. All members share the line, so nobody may fill it. */
+        const converting = new Map<string, number>();
 
-        members.post('/photos/jpeg', converting, async (req, reply) => {
+        members.post('/photos/jpeg', conversion, async (req, reply) => {
           if (!(await postTarget(req.userId))) {
             return reply.code(404).send({ error: 'no_channel' });
           }
-          const jpeg = Buffer.isBuffer(req.body) ? await heicToJpeg(req.body) : null;
+          if (!Buffer.isBuffer(req.body)) return reply.code(415).send({ error: 'not_a_photo' });
+          const inLine = converting.get(req.userId) ?? 0;
+          if (inLine >= MAX_IN_LINE) return reply.code(429).send({ error: 'busy' });
+          converting.set(req.userId, inLine + 1);
+          const jpeg = await heicToJpeg(req.body).finally(() => {
+            const left = converting.get(req.userId)! - 1;
+            if (left) converting.set(req.userId, left);
+            else converting.delete(req.userId);
+          });
           if (!jpeg) return reply.code(415).send({ error: 'not_a_photo' });
           return reply.type('image/jpeg').send(jpeg);
         });
 
         const posting = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } };
+
+        // By member and not by address, which changes with every network they join.
+        const countPost = app.createRateLimit({ ...POSTS, keyGenerator: (req) => req.userId });
 
         members.post('/posts/:activity', posting, async (req, reply) => {
           const { activity } = postParams.parse(req.params);
@@ -299,6 +327,10 @@ export async function buildApp(opts: AppOptions) {
           const author = await gateway.getMember(req.userId);
           const channel = await postTarget(req.userId);
           if (!author || !channel) return reply.code(404).send({ error: 'no_channel' });
+          const count = await countPost(req);
+          if (!count.isAllowed && count.isExceeded) {
+            return reply.code(429).send({ error: 'too_many_posts' });
+          }
 
           const message = await gateway.post(channel.id, {
             author,

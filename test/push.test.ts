@@ -92,3 +92,17 @@ test('only browser push services are accepted', async () => {
     expect(isPushEndpoint(bad)).toBe(false);
   }
 });
+
+test('keeps one address for a browser, and only the newest ten browsers of a member', async () => {
+  const { alice } = await withPush();
+  const at = (i: number) => ({ ...body, endpoint: `${endpoint}${i}` });
+  for (let i = 0; i < 20; i++) await alice.send('PUT', '/api/push', at(i));
+  const kept = () => ctx.store.pushSubscriptions(ALICE).map((s) => s.endpoint);
+  expect(kept()).toEqual([`${endpoint}19`]);
+
+  const bob = await ctx.signIn(BOB);
+  await bob.send('PUT', '/api/push', at(99));
+  for (let i = 100; i < 112; i++) await (await ctx.signIn(ALICE)).send('PUT', '/api/push', at(i));
+  expect(kept().sort()).toEqual(Array.from({ length: 10 }, (_, i) => `${endpoint}${102 + i}`));
+  expect(ctx.store.pushSubscriptions(BOB)).toHaveLength(1);
+});

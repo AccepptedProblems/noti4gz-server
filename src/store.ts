@@ -113,6 +113,9 @@ const toNotification = (r: Row): Notification => ({
   createdAt: r.created_at,
 });
 
+/** Browsers of one member that get alerts. Every message is sent to each of them. */
+const MAX_PUSH_PER_USER = 10;
+
 const marks = (list: readonly unknown[]) => list.map(() => '?').join(',');
 
 export class Store {
@@ -170,11 +173,25 @@ export class Store {
     return keys;
   }
 
-  /** Belongs to a session, so that it ends together with it. */
+  /**
+   * Belongs to a session, so that it ends together with it. A session is one browser and
+   * so has one subscription; past the limit, the member's oldest ones make way.
+   */
   savePushSubscription(tokenHash: string, s: PushSubscription) {
-    this.db
-      .prepare('INSERT OR REPLACE INTO push_subscriptions VALUES (?, ?, ?, ?)')
-      .run(s.endpoint, tokenHash, s.p256dh, s.auth);
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM push_subscriptions WHERE token_hash = ?').run(tokenHash);
+      this.db
+        .prepare('INSERT OR REPLACE INTO push_subscriptions VALUES (?, ?, ?, ?)')
+        .run(s.endpoint, tokenHash, s.p256dh, s.auth);
+      this.db
+        .prepare(
+          `DELETE FROM push_subscriptions WHERE endpoint IN (
+             SELECT endpoint FROM push_subscriptions p JOIN sessions USING (token_hash)
+             WHERE user_id = (SELECT user_id FROM sessions WHERE token_hash = ?)
+             ORDER BY p.rowid DESC LIMIT -1 OFFSET ?)`,
+        )
+        .run(tokenHash, MAX_PUSH_PER_USER);
+    })();
   }
 
   pushSubscriptions(userId: string, now = Date.now()): PushSubscription[] {

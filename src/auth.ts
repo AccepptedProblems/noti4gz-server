@@ -20,7 +20,11 @@ class OneTime<T> {
 
   put(value: T): string {
     const now = Date.now();
-    for (const [key, item] of this.items) if (item.expiresAt <= now) this.items.delete(key);
+    // Oldest first, so this stops at the first one that is still good.
+    for (const [key, item] of this.items) {
+      if (item.expiresAt > now) break;
+      this.items.delete(key);
+    }
     const key = secret();
     this.items.set(key, { value, expiresAt: now + this.ttlMs });
     return key;

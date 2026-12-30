@@ -1,3 +1,5 @@
+import { createServer, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Collection, DiscordAPIError, RESTJSONErrorCodes, type Client } from 'discord.js';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { DiscordBot } from '../src/discord/bot.js';
@@ -201,4 +203,78 @@ test('renews pictures in batches, keeping their size', async () => {
   expect(renewed.get(images[59]!)).toBe(
     `${PROXY}/59.png?ex=7&is=8&hm=9&format=webp&width=800&height=600`,
   );
+});
+
+test('asks Discord about an outsider once, until they join', async () => {
+  const raw = { code: RESTJSONErrorCodes.UnknownMember, message: 'Unknown Member' };
+  const fetch = vi.fn(async (_id: string): Promise<unknown> => {
+    throw new DiscordAPIError(raw, raw.code, 404, 'GET', '', {});
+  });
+  client.guilds.cache.set(GUILD, { members: { fetch } } as never);
+  for (let i = 0; i < 5; i++) expect(await bot.getMember('5')).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  const joined = {
+    id: '5',
+    guild: { id: GUILD },
+    displayName: 'New',
+    displayAvatarURL: () => '',
+    roles: { cache: new Collection() },
+  };
+  fetch.mockImplementation(async () => joined);
+  client.emit('guildMemberAdd', joined as never);
+  expect(await bot.getMember('5')).toMatchObject({ displayName: 'New' });
+});
+
+test('takes photos only from members who have accepted the rules', async () => {
+  const member = { id: '5', pending: true, isCommunicationDisabled: () => false };
+  const members = { fetch: async () => member, fetchMe: async () => ({ id: BOT }) };
+  client.guilds.cache.set(GUILD, { members } as never);
+  channel.permissionsFor = () => ({ has: () => true });
+  channel.isVoiceBased = () => false;
+  expect(await bot.postTarget('5', CHANNEL)).toBeNull();
+  member.pending = false;
+  expect(await bot.postTarget('5', CHANNEL)).toBe('chan');
+});
+
+/** Counts what reaches a Discord that answers in its own way. */
+async function discordThat(answer: (res: ServerResponse) => void) {
+  let received = 0;
+  const server = createServer((req, res) => {
+    req.resume().on('end', () => (received++, answer(res)));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  client.rest.options.api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const stop = () => (server.closeAllConnections(), server.close());
+  return { received: () => received, stop };
+}
+
+const WEBHOOK = '/webhooks/900000000000000004/token';
+
+test.each([
+  ['fails after taking it', (res: ServerResponse) => res.writeHead(502).end()],
+  ['drops the connection', (res: ServerResponse) => res.destroy()],
+])('sends a post once when Discord %s', async (_, answer) => {
+  const discord = await discordThat(answer);
+  await expect(client.rest.post(WEBHOOK, { body: {}, auth: false })).rejects.toThrow();
+  expect(discord.received()).toBe(1);
+  discord.stop();
+});
+
+test('sends a post once when Discord is slow, and waits for it', async () => {
+  client.rest.options.timeout = 50;
+  const slow = (res: ServerResponse) =>
+    setTimeout(() => res.setHeader('content-type', 'application/json').end('{"id":"1"}'), 300);
+  const discord = await discordThat(slow);
+  const sending = client.rest.post(WEBHOOK, { body: {}, auth: false });
+  await expect(sending).resolves.toEqual({ id: '1' });
+  expect(discord.received()).toBe(1);
+  discord.stop();
+});
+
+test('still asks again when a question to Discord fails', async () => {
+  const discord = await discordThat((res) => res.writeHead(502).end());
+  await expect(client.rest.get('/users/1', { auth: false })).rejects.toThrow();
+  expect(discord.received()).toBe(4);
+  discord.stop();
 });

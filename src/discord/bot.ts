@@ -1,6 +1,7 @@
 import {
   ChannelType,
   Client,
+  DefaultRestOptions,
   DiscordAPIError,
   EmbedType,
   Events,
@@ -13,6 +14,7 @@ import {
   type GuildBasedChannel,
   type GuildMember,
   type Message,
+  type RESTOptions,
   type TextChannel,
   type Webhook,
   type WebhookType,
@@ -34,6 +36,28 @@ const WEBHOOK_NAME = 'w4gz-noti';
 /** What Discord renews in one request, and how long a list may wait for it. */
 const RENEW_BATCH = 50;
 const RENEW_TIMEOUT_MS = 3000;
+
+/** How long to believe that someone is not in the server, unless they join. */
+const OUTSIDER_MS = 60_000;
+
+/** How long Discord may take for a post, as photos go up slowly from a home server. */
+const POST_TIMEOUT_MS = 60_000;
+
+/**
+ * discord.js repeats a request that got no good answer. Discord may have taken a post by
+ * then, and would show it up to four times, so these are sent only once.
+ */
+const makeRequest: RESTOptions['makeRequest'] = async (url, init) => {
+  const isPost = init.method === 'POST' && /\/webhooks\/\d+\//.test(url);
+  if (!isPost) return DefaultRestOptions.makeRequest(url, init);
+  const signal = AbortSignal.timeout(POST_TIMEOUT_MS);
+  const res = await DefaultRestOptions.makeRequest(url, { ...init, signal }).catch((cause) => {
+    // A new error, as discord.js tells by the old one whether to repeat.
+    throw new Error('Discord did not answer a post', { cause });
+  });
+  if (res.status >= 500) throw new Error(`Discord answered a post with ${res.status}`);
+  return res;
+};
 
 const NOT_FOUND = new Set<number | string>([
   RESTJSONErrorCodes.UnknownMember,
@@ -62,6 +86,7 @@ export class DiscordBot implements DiscordGateway {
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.MessageContent,
     ],
+    rest: { makeRequest },
     // Needed to hear about deletions of messages that are not cached.
     partials: [Partials.Message],
     makeCache: Options.cacheWithLimits({ ...Options.DefaultMakeCacheSettings, MessageManager: 0 }),
@@ -70,6 +95,9 @@ export class DiscordBot implements DiscordGateway {
   /** By channel. They let photos go out under the name and picture of the member. */
   private readonly webhooks = new Map<string, Promise<Webhook<WebhookType.Incoming>>>();
   private readonly webhookIds = new Set<string>();
+
+  /** Who is not in the server, and until when to believe it. Oldest first. */
+  private readonly outsiders = new Map<string, number>();
 
   constructor(
     private readonly token: string,
@@ -93,6 +121,9 @@ export class DiscordBot implements DiscordGateway {
     });
     client.on(Events.MessageBulkDelete, (messages, channel) => {
       if (channel.guildId === guildId) handlers.onMessagesDeleted([...messages.keys()]);
+    });
+    client.on(Events.GuildMemberAdd, (member) => {
+      if (member.guild.id === guildId) this.outsiders.delete(member.id);
     });
     client.on(Events.GuildMemberRemove, (member) => {
       if (member.guild.id === guildId) handlers.onMemberRemoved(member.id);
@@ -264,9 +295,24 @@ export class DiscordBot implements DiscordGateway {
     return guild;
   }
 
-  /** The cache is kept fresh by the GuildMembers intent. */
-  private fetchMember(userId: string) {
-    return orNull(this.requireGuild().members.fetch(userId));
+  /**
+   * Members are cached, and the GuildMembers intent keeps that fresh. Outsiders are
+   * remembered here, or they could keep the bot busy asking Discord about them.
+   */
+  private async fetchMember(userId: string) {
+    const guild = this.requireGuild();
+    if ((this.outsiders.get(userId) ?? 0) > Date.now()) return null;
+    const member = await orNull(guild.members.fetch(userId));
+    if (!member) {
+      const now = Date.now();
+      for (const [id, until] of this.outsiders) {
+        if (until > now) break;
+        this.outsiders.delete(id);
+      }
+      this.outsiders.delete(userId);
+      this.outsiders.set(userId, now + OUTSIDER_MS);
+    }
+    return member;
   }
 
   private async fetchChannel(id: string): Promise<GuildBasedChannel | null> {
@@ -319,6 +365,8 @@ async function canPost(member: GuildMember, channel: GuildBasedChannel): Promise
     : PermissionFlagsBits.SendMessages;
   return (
     !member.isCommunicationDisabled() &&
+    // Has yet to accept the rules of the server.
+    !member.pending &&
     (channel.permissionsFor(member)?.has(send | PermissionFlagsBits.AttachFiles) ?? false) &&
     (await canRead(member, channel))
   );
